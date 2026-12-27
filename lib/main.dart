@@ -1,9 +1,11 @@
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:archive/archive.dart';
 import 'package:flutter/material.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:google_mlkit_translation/google_mlkit_translation.dart';
+import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
@@ -20,6 +22,8 @@ class Bubble {
   final Rect rect;
   final String source;
   final TextEditingController text;
+  Color bg = Colors.white;
+  Color fg = Colors.black;
 }
 
 class ComicPage {
@@ -34,6 +38,55 @@ const langs = {
   'Tiếng Hàn': (TextRecognitionScript.korean, TranslateLanguage.korean),
   'Tiếng Trung': (TextRecognitionScript.chinese, TranslateLanguage.chinese),
 };
+
+int median(Iterable<int> v) {
+  final l = v.toList()..sort();
+  return l[l.length ~/ 2];
+}
+
+double lum(num r, num g, num b) => 0.299 * r + 0.587 * g + 0.114 * b;
+
+// Lấy màu nền từ viền khung chữ, màu chữ từ các điểm khác biệt nhất bên trong
+void sampleColors(img.Image src, Bubble b) {
+  final x0 = b.rect.left.floor().clamp(0, src.width - 1);
+  final y0 = b.rect.top.floor().clamp(0, src.height - 1);
+  final x1 = b.rect.right.ceil().clamp(0, src.width - 1);
+  final y1 = b.rect.bottom.ceil().clamp(0, src.height - 1);
+  if (x1 <= x0 || y1 <= y0) return;
+
+  final border = <img.Pixel>[];
+  for (var x = x0; x <= x1; x++) {
+    border.add(src.getPixel(x, y0));
+    border.add(src.getPixel(x, y1));
+  }
+  for (var y = y0; y <= y1; y++) {
+    border.add(src.getPixel(x0, y));
+    border.add(src.getPixel(x1, y));
+  }
+  final br = median(border.map((p) => p.r.toInt()));
+  final bgG = median(border.map((p) => p.g.toInt()));
+  final bb = median(border.map((p) => p.b.toInt()));
+  b.bg = Color.fromARGB(255, br, bgG, bb);
+
+  final bgLum = lum(br, bgG, bb);
+  final dark = bgLum > 128; // nền sáng -> chữ tối, và ngược lại
+  final ink = <img.Pixel>[];
+  for (var y = y0; y <= y1; y++) {
+    for (var x = x0; x <= x1; x++) {
+      final p = src.getPixel(x, y);
+      final l = lum(p.r, p.g, p.b);
+      if (dark ? l < bgLum - 60 : l > bgLum + 60) ink.add(p);
+    }
+  }
+  if (ink.isEmpty) {
+    b.fg = dark ? Colors.black : Colors.white;
+    return;
+  }
+  int avg(int Function(img.Pixel) f) =>
+      ink.map(f).reduce((a, c) => a + c) ~/ ink.length;
+  b.fg = Color.fromARGB(255, avg((p) => p.r.toInt()),
+      avg((p) => p.g.toInt()), avg((p) => p.b.toInt()));
+}
 
 class Home extends StatefulWidget {
   const Home({super.key});
@@ -78,6 +131,7 @@ class _HomeState extends State<Home> {
             await models.downloadModel(l.bcpCode, isWifiRequired: false);
           }
         }
+        final tmpDir = await getTemporaryDirectory();
         final ocr = TextRecognizer(script: script);
         final translator = OnDeviceTranslator(
             sourceLanguage: source,
@@ -86,16 +140,31 @@ class _HomeState extends State<Home> {
         try {
           for (var i = 0; i < files.length; i++) {
             setState(() => status = 'Đang dịch ảnh ${i + 1}/${files.length}');
-            final found = await ocr
-                .processImage(InputImage.fromFilePath(files[i].path));
+            final src = img.decodeImage(await files[i].readAsBytes())!;
+
+            // Tiền xử lý để OCR đọc chính xác hơn: phóng to, chuyển xám, tăng tương phản
+            final scale = src.width < 1600 ? 2.0 : 1.0;
+            final prep = img.grayscale(img.copyResize(src,
+                width: (src.width * scale).round()));
+            img.adjustColor(prep, contrast: 1.3);
+            final tmpPath = '${tmpDir.path}/ocr_$i.png';
+            await File(tmpPath).writeAsBytes(img.encodePng(prep));
+
+            final found =
+                await ocr.processImage(InputImage.fromFilePath(tmpPath));
             final bubbles = <Bubble>[];
             for (final b in found.blocks) {
+              final r = b.boundingBox;
+              final rect = Rect.fromLTWH(r.left / scale, r.top / scale,
+                  r.width / scale, r.height / scale);
               final joined = source == TranslateLanguage.japanese ||
                       source == TranslateLanguage.chinese
                   ? b.text.replaceAll('\n', '')
                   : b.text.replaceAll('\n', ' ');
-              bubbles.add(Bubble(b.boundingBox, joined,
-                  await translator.translateText(joined)));
+              final bubble = Bubble(
+                  rect, joined, await translator.translateText(joined));
+              sampleColors(src, bubble);
+              bubbles.add(bubble);
             }
             result.add(ComicPage(files[i], bubbles));
           }
@@ -106,27 +175,28 @@ class _HomeState extends State<Home> {
         setState(() => pages = result);
       });
 
-  Future<List<int>> render(ComicPage page) async {
+  Future<Uint8List> render(ComicPage page) async {
     final codec =
         await ui.instantiateImageCodec(await page.file.readAsBytes());
     final image = (await codec.getNextFrame()).image;
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
     canvas.drawImage(image, Offset.zero, Paint());
+
     for (final b in page.bubbles) {
       final value = b.text.text.trim();
       if (value.isEmpty) continue; // để trống = giữ nguyên chữ gốc
-      final box = b.rect.inflate(4);
-      canvas.drawRRect(RRect.fromRectAndRadius(box, const Radius.circular(8)),
-          Paint()..color = Colors.white);
+      final box = b.rect.inflate(2);
+      // Phủ chữ gốc bằng đúng màu nền của khung
+      canvas.drawRect(box, Paint()..color = b.bg);
+
       var size = (box.height / 2).clamp(8.0, 60.0);
       late TextPainter painter;
       while (true) {
         painter = TextPainter(
           text: TextSpan(
               text: value,
-              style: TextStyle(
-                  color: Colors.black, fontSize: size, height: 1.15)),
+              style: TextStyle(color: b.fg, fontSize: size, height: 1.15)),
           textAlign: TextAlign.center,
           textDirection: TextDirection.ltr,
         )..layout(minWidth: box.width, maxWidth: box.width);
@@ -136,6 +206,7 @@ class _HomeState extends State<Home> {
       painter.paint(
           canvas, Offset(box.left, box.center.dy - painter.height / 2));
     }
+
     final out =
         await recorder.endRecording().toImage(image.width, image.height);
     final data = await out.toByteData(format: ui.ImageByteFormat.png);
