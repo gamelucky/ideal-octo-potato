@@ -141,13 +141,11 @@ class _EditorState extends State<Editor> {
       appBar: AppBar(title: const Text('Khoanh vùng chữ'), actions: [
         TextButton(
             onPressed: () => setState(() => drawing = !drawing),
-            child: Text(drawing ? 'Chuyển sang cuộn' : 'Chuyển sang khoanh')),
+            child: Text(drawing ? 'Phóng to / di chuyển' : 'Khoanh chữ')),
       ]),
       body: src == null
           ? const Center(child: CircularProgressIndicator())
-          : SingleChildScrollView(
-              physics: drawing ? const NeverScrollableScrollPhysics() : null,
-              child: LayoutBuilder(builder: (context, box) {
+          : LayoutBuilder(builder: (context, box) {
                 final scale = box.maxWidth / src!.width;
                 final size = Size(src!.width.toDouble(), src!.height.toDouble());
                 Offset toImage(Offset p) => Offset(
@@ -164,7 +162,13 @@ class _EditorState extends State<Editor> {
                                   border:
                                       Border.all(color: color, width: 2)))),
                     );
-                return GestureDetector(
+                return InteractiveViewer(
+                  constrained: false,
+                  panEnabled: !drawing,
+                  scaleEnabled: !drawing,
+                  minScale: 1,
+                  maxScale: 8,
+                  child: GestureDetector(
                   onPanStart: !drawing || busy
                       ? null
                       : (d) => start = toImage(d.localPosition),
@@ -188,9 +192,9 @@ class _EditorState extends State<Editor> {
                           busy ? null : () => edit(b.rect, old: b)),
                     if (drag != null) frame(drag!, Colors.blue, null),
                   ]),
+                  ),
                 );
               }),
-            ),
       bottomNavigationBar: busy ? const LinearProgressIndicator() : null,
     );
   }
